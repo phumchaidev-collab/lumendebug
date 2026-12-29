@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Install a reviewed copy with python3 .githooks/pre-push --install."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def stop(reason):
+    sys.exit("Push blocked. " + reason)
+
+
+def git(*args):
+    result = subprocess.run(["git", *args], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if result.returncode:
+        stop("Cannot inspect Git history. Fetch the base and retry.")
+    return result.stdout
+
+
+def install():
+    if not shutil.which("gitleaks"):
+        stop("Install Gitleaks v8.30.1 or newer first.")
+    if git("config", "--list", "--name-only").lower().splitlines().count(b"core.hookspath"):
+        stop("Custom hooks directory. Chain the reviewed hook with the same stdin.")
+    hook = Path(os.fsdecode(git("rev-parse", "--git-path", "hooks/pre-push").rstrip(b"\n")))
+    source = Path(__file__).read_bytes()
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    if hook.is_symlink() or hook.exists():
+        if hook.is_symlink() or not hook.is_file() or hook.read_bytes() != source:
+            stop("Existing hook preserved. Review and chain both checks with the same stdin.")
+    else:
+        with hook.open("xb") as stream:
+            stream.write(source)
+    hook.chmod(hook.stat().st_mode | 0o500)
+    print("Gitleaks pre-push hook installed.")
+
+
+def commit(oid):
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        stop("Invalid object ID.")
+    return git("rev-parse", "--verify", oid + "^{commit}").strip().decode("ascii")
+
+
+def remote_bases(remote, url):
+    # New refs have no previous object. Only exclude commits the destination
+    # advertises now. Stale remote-tracking refs can hide unpushed history.
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
+        return []
+    if remote not in git("remote").decode().splitlines():
+        return []
+    if git("remote", "get-url", remote).rstrip(b"\n") != os.fsencode(url):
+        return []
+    refs = git("ls-remote", "--heads", "--tags", remote).splitlines()
+    ids = {row.split(b"\t")[0] for row in refs}
+    if not ids:
+        return []
+    types = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                           input=b"\n".join(ids) + b"\n", stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, check=True).stdout.splitlines()
+    return ["^" + row.split()[0].decode("ascii") for row in types if row.endswith(b" commit")]
+
+
+def scan(tip, excludes, options):
+    revisions = [commit(tip), *excludes]
+    if git("rev-parse", "--is-shallow-repository").strip() == b"true":
+        boundary = Path(os.fsdecode(git("rev-parse", "--git-path", "shallow").strip()))
+        if set(boundary.read_bytes().splitlines()).intersection(git("rev-list", *revisions).splitlines()):
+            stop("Incomplete history. Deepen the checkout to include the published base.")
+    flags = ["--no-renames", "--diff-merges=first-parent", *revisions]
+    paths = git("log", "--format=", "--name-only", "-z", "--diff-filter=ACMRT", *flags)
+    for path in paths.split(b"\0"):
+        name = path.rsplit(b"/", 1)[-1].lower()
+        if name == b".env" or (name.startswith(b".env.") and
+                               not name.endswith((b".example", b".sample", b".template"))):
+            stop("An outgoing commit contains an environment file. Remove it from the range.")
+    def check(args, data=b""):
+        result = subprocess.run(["gitleaks", *args, *options], input=data,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            stop("Gitleaks found a potential secret or failed. Review the range privately.")
+    check(["git", "--log-opts=" + " ".join(flags), "."])
+    messages = git("log", "--format=%B", *revisions)
+    while git("cat-file", "-t", tip).strip() == b"tag":
+        tag = git("cat-file", "tag", tip)
+        messages += b"\n" + tag
+        tip = tag.splitlines()[0].split()[1].decode("ascii")
+        commit(tip)
+    if messages.strip():
+        check(["stdin"], messages)
+
+
+def main():
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    args = sys.argv[1:]
+    if args == ["--install"]:
+        return install()
+    with tempfile.TemporaryDirectory() as temp:
+        config = Path(temp, "defaults.toml")
+        config.write_text("[extend]\nuseDefault = true\n", encoding="ascii")
+        options = ["--redact=100", "--no-banner", "--ignore-gitleaks-allow",
+                   "--gitleaks-ignore-path", temp, "--config", str(config)]
+        if len(args) in (2, 3) and args[0] == "--scan":
+            return scan(args[1], ["^" + commit(args[2])] if len(args) == 3 else [], options)
+        if len(args) != 2:
+            stop("Expected Git pre-push input, --install or --scan TIP_SHA [BASE_SHA].")
+        bases = None
+        for line in sys.stdin.buffer:
+            _, new, _, old = line.decode("ascii", "replace").split()
+            if not new.strip("0"):
+                continue  # ref deletion
+            if old.strip("0"):
+                excludes = ["^" + commit(old)]
+            else:
+                if bases is None:
+                    bases = remote_bases(*args)
+                excludes = bases
+            scan(new, excludes, options)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        stop("Cannot complete the scan. Check Git, Python 3, Gitleaks and local history.")
